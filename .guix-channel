@@ -1,0 +1,9 @@
+;; SPDX-FileCopyrightText: 2026 Giacomo Leidi
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+;;
+;; This file lets us present this repo as a Guix channel.
+
+(channel
+ (version 0)
+ (url "file:///PLACEHOLDER")      ;TODO: the public repository, once there is one
+ (directory ".guix/modules"))     ;look for package modules under .guix/modules

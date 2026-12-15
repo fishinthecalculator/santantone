@@ -1,0 +1,5 @@
+The files under internal/sources/testdata are search result pages of
+immobiliare.it, idealista.it and casa.it, recorded once by
+scripts/capture-fixture.sh.  They belong to the respective platforms and
+advertisers, carry no licence grant, and are kept only so that the parser
+tests can run offline.  Do not redistribute them outside this repository.

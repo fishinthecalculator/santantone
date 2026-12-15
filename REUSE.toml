@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Giacomo Leidi
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+version = 1
+
+[[annotations]]
+path = ["go.mod", "go.sum", ".gitignore", "COPYING"]
+SPDX-FileCopyrightText = "2026 Giacomo Leidi"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+[[annotations]]
+path = "internal/sources/testdata/**"
+SPDX-FileCopyrightText = "The respective platforms and advertisers"
+SPDX-License-Identifier = "LicenseRef-Test-Fixture"

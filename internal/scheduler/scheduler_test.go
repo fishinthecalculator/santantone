@@ -1,0 +1,219 @@
+// SPDX-FileCopyrightText: 2026 Giacomo Leidi
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"santantone/internal/fetch"
+	"santantone/internal/model"
+	"santantone/internal/store"
+)
+
+// fakeSource serves pages of ids: page n of URL "fake://P/n" holds ids
+// pages[n-1].
+type fakeSource struct {
+	pages  [][]string
+	newest bool
+}
+
+func (fakeSource) Name() string { return "fake" }
+
+func (fakeSource) PageURL(spec model.SearchSpec, page int) (string, error) {
+	return fmt.Sprintf("fake://%s/%d", spec.Province, page), nil
+}
+
+func (f fakeSource) Parse(html []byte) ([]model.Listing, int, error) {
+	var out []model.Listing
+	for _, id := range strings.Fields(string(html)) {
+		out = append(out, model.Listing{Source: "fake", SourceID: id, URL: "https://x/" + id, Title: id, PriceEUR: 100})
+	}
+	return out, len(f.pages), nil
+}
+
+func (f fakeSource) NewestFirst() bool { return f.newest }
+
+type fakeFetcher struct {
+	src     *fakeSource
+	blocked bool
+	got     []string
+}
+
+func (f *fakeFetcher) Get(_ context.Context, url string) ([]byte, error) {
+	f.got = append(f.got, url)
+	if f.blocked {
+		return nil, fmt.Errorf("%s: %w", url, fetch.ErrBlocked)
+	}
+	n, _ := strconv.Atoi(url[strings.LastIndexByte(url, '/')+1:])
+	return []byte(strings.Join(f.src.pages[n-1], " ")), nil
+}
+
+func (f *fakeFetcher) Close() error { return nil }
+
+func setup(t *testing.T, src *fakeSource, maxPages int) (*Scheduler, *fakeFetcher, *store.Store, *time.Time) {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	now := time.Unix(1_800_000_000, 0)
+	f := &fakeFetcher{src: src}
+	s := New(Config{
+		Store:    db,
+		Fetcher:  f,
+		Sources:  []model.Source{src},
+		Searches: []model.SearchSpec{{Province: "BO"}},
+		Interval: time.Hour,
+		MaxPages: maxPages,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:      func() time.Time { return now },
+	})
+	return s, f, db, &now
+}
+
+func count(t *testing.T, db *store.Store, gone bool) int {
+	t.Helper()
+	got, err := db.Listings(context.Background(), store.Filter{IncludeGone: gone}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(got)
+}
+
+func TestFullWalkAndGone(t *testing.T) {
+	src := &fakeSource{pages: [][]string{{"a", "b"}, {"c", "d"}}}
+	s, f, db, now := setup(t, src, 10)
+	ctx := context.Background()
+	if err := s.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.got) != 2 || count(t, db, false) != 4 {
+		t.Fatalf("fetched %v, %d listings", f.got, count(t, db, false))
+	}
+	// "b" disappears; casa-like source (not newest first) walks all pages.
+	src.pages = [][]string{{"a", "c"}, {"d"}}
+	*now = now.Add(time.Hour)
+	f.got = nil
+	if err := s.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if count(t, db, false) != 3 || count(t, db, true) != 4 {
+		t.Errorf("after gone: %d visible, %d total", count(t, db, false), count(t, db, true))
+	}
+	st, _ := db.GetSourceState(ctx, "fake")
+	if st.Status != "ok" || st.Listings != 3 {
+		t.Errorf("state %+v", st)
+	}
+	r, _ := db.LastRun(ctx, true)
+	if r.Status != "ok" {
+		t.Errorf("run %+v", r)
+	}
+}
+
+func TestStopAtKnownWhenNewestFirst(t *testing.T) {
+	src := &fakeSource{pages: [][]string{{"a", "b"}, {"c", "d"}, {"e"}}, newest: true}
+	s, f, db, now := setup(t, src, 10)
+	ctx := context.Background()
+	s.RunOnce(ctx)
+	src.pages = [][]string{{"z", "a"}, {"b", "c"}, {"d", "e"}}
+	*now = now.Add(time.Hour)
+	f.got = nil
+	s.RunOnce(ctx)
+	if len(f.got) != 1 {
+		t.Errorf("fetched %v, want only page 1", f.got)
+	}
+	// An early stop is no full walk: nothing may be marked gone.
+	if count(t, db, false) != 6 {
+		t.Errorf("%d listings, want 6", count(t, db, false))
+	}
+}
+
+func TestMaxPages(t *testing.T) {
+	src := &fakeSource{pages: [][]string{{"a"}, {"b"}, {"c"}}}
+	s, f, db, now := setup(t, src, 2)
+	ctx := context.Background()
+	s.RunOnce(ctx)
+	if len(f.got) != 2 {
+		t.Errorf("fetched %v, want 2 pages", f.got)
+	}
+	// A capped walk is no full walk either.
+	src.pages = [][]string{{"x"}, {"y"}, {"z"}}
+	*now = now.Add(time.Hour)
+	s.RunOnce(ctx)
+	if count(t, db, false) != 4 {
+		t.Errorf("%d listings, want 4", count(t, db, false))
+	}
+}
+
+func TestBlockedBackoff(t *testing.T) {
+	src := &fakeSource{pages: [][]string{{"a"}}}
+	s, f, db, now := setup(t, src, 10)
+	ctx := context.Background()
+	f.blocked = true
+	s.RunOnce(ctx)
+	st, _ := db.GetSourceState(ctx, "fake")
+	if st.Status != "blocked" || st.BackoffLevel != 1 || !st.BlockedUntil.Equal(now.Add(time.Hour)) {
+		t.Fatalf("state %+v", st)
+	}
+	if r, _ := db.LastRun(ctx, true); r.Status != "error" {
+		t.Errorf("run %+v", r)
+	}
+	// Inside the backoff window, no request at all.
+	f.got = nil
+	*now = now.Add(30 * time.Minute)
+	s.RunOnce(ctx)
+	if len(f.got) != 0 {
+		t.Errorf("fetched during backoff: %v", f.got)
+	}
+	// After it, blocked again: the delay doubles.
+	*now = now.Add(time.Hour)
+	s.RunOnce(ctx)
+	st, _ = db.GetSourceState(ctx, "fake")
+	if st.BackoffLevel != 2 || !st.BlockedUntil.Equal(now.Add(2*time.Hour)) {
+		t.Errorf("state %+v", st)
+	}
+	// Unblocked: back to normal.
+	f.blocked = false
+	*now = now.Add(3 * time.Hour)
+	s.RunOnce(ctx)
+	st, _ = db.GetSourceState(ctx, "fake")
+	if st.Status != "ok" || st.BackoffLevel != 0 || !st.BlockedUntil.IsZero() {
+		t.Errorf("state %+v", st)
+	}
+}
+
+func TestBackoffDelay(t *testing.T) {
+	want := []time.Duration{time.Hour, 2 * time.Hour, 4 * time.Hour, 8 * time.Hour, 16 * time.Hour, 24 * time.Hour, 24 * time.Hour}
+	for i, w := range want {
+		if got := BackoffDelay(i + 1); got != w {
+			t.Errorf("BackoffDelay(%d) = %v, want %v", i+1, got, w)
+		}
+	}
+}
+
+func TestTriggerIgnoredWhileRunning(t *testing.T) {
+	s, _, _, _ := setup(t, &fakeSource{pages: [][]string{{"a"}}}, 1)
+	if !s.Trigger() {
+		t.Fatal("first trigger refused")
+	}
+	if s.Trigger() {
+		t.Error("second pending trigger accepted")
+	}
+	s.mu.Lock()
+	s.running = true
+	s.mu.Unlock()
+	<-s.trigger
+	if s.Trigger() {
+		t.Error("trigger accepted while running")
+	}
+}

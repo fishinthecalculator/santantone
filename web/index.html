@@ -1,0 +1,72 @@
+<!doctype html>
+<!--
+SPDX-FileCopyrightText: 2026 Giacomo Leidi
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>santantone · affitti a Bologna e Modena</title>
+  <link rel="stylesheet" href="/static/vendor/maplibre-gl.css">
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header>
+    <h1><a href="/">santantone</a></h1>
+    <form id="filters" aria-label="Filtri">
+      <fieldset>
+        <legend>Prezzo (€/mese)</legend>
+        <label>min <input type="number" name="price_min" min="0" step="50" inputmode="numeric"></label>
+        <label>max <input type="number" name="price_max" min="0" step="50" inputmode="numeric"></label>
+      </fieldset>
+      <fieldset>
+        <legend>Superficie (m²)</legend>
+        <label>min <input type="number" name="m2_min" min="0" step="5" inputmode="numeric"></label>
+        <label>max <input type="number" name="m2_max" min="0" step="5" inputmode="numeric"></label>
+      </fieldset>
+      <fieldset>
+        <legend>Locali</legend>
+        <label>min <input type="number" name="rooms_min" min="1" max="10" inputmode="numeric"></label>
+        <label>max <input type="number" name="rooms_max" min="1" max="10" inputmode="numeric"></label>
+      </fieldset>
+      <fieldset>
+        <legend>Altitudine del comune (m s.l.m.)</legend>
+        <label>min <input type="number" name="alt_min" min="0" step="50" inputmode="numeric"></label>
+        <label>max <input type="number" name="alt_max" min="0" step="50" inputmode="numeric"></label>
+      </fieldset>
+      <fieldset>
+        <legend>Zona</legend>
+        <label>Provincia
+          <select name="province">
+            <option value="">Tutte</option>
+            <option value="BO">Bologna</option>
+            <option value="MO">Modena</option>
+          </select>
+        </label>
+        <label><input type="checkbox" name="include_gone" value="true"> anche ritirati</label>
+      </fieldset>
+      <button type="reset">Azzera</button>
+    </form>
+    <div class="actions">
+      <button id="refresh" type="button">Aggiorna ora</button>
+      <p id="status" role="status" aria-live="polite">Caricamento…</p>
+    </div>
+  </header>
+  <main>
+    <section id="map" aria-label="Mappa degli annunci"></section>
+    <section id="list" aria-labelledby="results-title">
+      <h2 id="results-title">Annunci <output id="count"></output></h2>
+      <ol id="results"></ol>
+    </section>
+  </main>
+  <footer>
+    <a href="/info">Perché si chiama santantone?</a>
+    · Mappa © <a href="https://openfreemap.org" rel="noopener">OpenFreeMap</a>,
+    dati © <a href="https://www.openstreetmap.org/copyright" rel="noopener">OpenStreetMap</a>
+    · <a href="/weblabels" rel="jslicense">Informazioni sulle licenze JavaScript</a>
+  </footer>
+</body>
+</html>
