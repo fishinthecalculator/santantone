@@ -36,7 +36,10 @@ type NewestFirster interface {
 type Store interface {
 	Upsert(ctx context.Context, l model.Listing, now time.Time) (bool, error)
 	Known(ctx context.Context, source string, ids []string) (map[string]bool, error)
-	MarkGone(ctx context.Context, source, province string, since time.Time) (int64, error)
+	DeleteUnseen(ctx context.Context, source, province string, since time.Time) (int64, error)
+	Delete(ctx context.Context, source, id string) error
+	Unconfirmed(ctx context.Context, source string, since time.Time, limit int) ([]store.ToCheck, error)
+	MarkChecked(ctx context.Context, source, id string, now time.Time) error
 	StartRun(ctx context.Context, now time.Time) (int64, error)
 	EndRun(ctx context.Context, id int64, now time.Time, status, msg string) error
 	LastRun(ctx context.Context, finished bool) (*store.Run, error)
@@ -53,8 +56,11 @@ type Config struct {
 	Searches []model.SearchSpec
 	Interval time.Duration
 	MaxPages int // per source and search
-	Logger   *slog.Logger
-	Now      func() time.Time // for tests
+	// MaxChecks is how many adverts per source and run are opened to see
+	// whether they were closed, among those the run did not meet.
+	MaxChecks int
+	Logger    *slog.Logger
+	Now       func() time.Time // for tests
 }
 
 // Scheduler fetches every source for every search.
@@ -230,6 +236,35 @@ func (s *Scheduler) runSource(ctx context.Context, src model.Source, runStart ti
 		}
 	}
 
+	st.ChecksDeleted = 0
+	switch {
+	case blocked:
+	case s.cfg.Now().Before(st.ChecksBlockedUntil):
+		s.cfg.Logger.Info("advert checks in backoff", "source", name, "until", st.ChecksBlockedUntil)
+	default:
+		n, err := s.checkClosed(ctx, src, runStart)
+		st.ChecksDeleted = n
+		switch {
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+			return err
+		case errors.Is(err, fetch.ErrBlocked):
+			// Some platforms guard advert pages harder than searches:
+			// back off the checks only, and keep searching.
+			st.CheckBackoffLevel++
+			st.ChecksBlockedUntil = s.cfg.Now().Add(BackoffDelay(st.CheckBackoffLevel))
+			s.cfg.Logger.Warn("advert checks blocked", "source", name, "until", st.ChecksBlockedUntil)
+		case err != nil:
+			s.cfg.Logger.Warn("advert checks failed", "source", name, "err", err)
+			errs = append(errs, fmt.Sprintf("checks: %v", err))
+		default:
+			st.CheckBackoffLevel = 0
+			st.ChecksBlockedUntil = time.Time{}
+		}
+		if n > 0 {
+			s.cfg.Logger.Info("closed adverts deleted", "source", name, "count", n)
+		}
+	}
+
 	switch {
 	case blocked:
 		st.BackoffLevel++
@@ -251,6 +286,44 @@ func (s *Scheduler) runSource(ctx context.Context, src model.Source, runStart ti
 		return errors.New(st.Error)
 	}
 	return nil
+}
+
+// checkClosed opens the adverts of up to MaxChecks listings of src that
+// this run did not meet, longest unconfirmed first, and deletes those whose
+// advert was closed.  Search walks rarely reach every page, so this is how
+// closed adverts eventually disappear.  It returns how many it deleted.
+func (s *Scheduler) checkClosed(ctx context.Context, src model.Source, runStart time.Time) (int, error) {
+	cc, ok := src.(model.ClosedChecker)
+	if !ok || s.cfg.MaxChecks <= 0 {
+		return 0, nil
+	}
+	name := src.Name()
+	todo, err := s.cfg.Store.Unconfirmed(ctx, name, runStart, s.cfg.MaxChecks)
+	if err != nil {
+		return 0, err
+	}
+	deleted := 0
+	for _, c := range todo {
+		pg, err := s.cfg.Fetcher.Get(ctx, c.URL)
+		if err != nil {
+			if errors.Is(err, fetch.ErrBlocked) || ctx.Err() != nil {
+				return deleted, err
+			}
+			// Try again in a later run.
+			s.cfg.Logger.Warn("advert check", "source", name, "id", c.SourceID, "err", err)
+			continue
+		}
+		if cc.AdvertClosed(c.SourceID, pg) {
+			s.cfg.Logger.Info("advert closed", "source", name, "id", c.SourceID, "status", pg.Status, "url", pg.URL)
+			if err := s.cfg.Store.Delete(ctx, name, c.SourceID); err != nil {
+				return deleted, err
+			}
+			deleted++
+		} else if err := s.cfg.Store.MarkChecked(ctx, name, c.SourceID, s.cfg.Now()); err != nil {
+			return deleted, err
+		}
+	}
+	return deleted, nil
 }
 
 // BackoffDelay returns the wait after the level-th consecutive block: 1 h,
@@ -320,7 +393,7 @@ func (s *Scheduler) runSearch(ctx context.Context, src model.Source, spec model.
 		s.cfg.Logger.Info("page", "source", name, "province", spec.Province, "page", page, "of", totalPages, "items", len(items), "known", len(known))
 		if len(items) == 0 {
 			if page < totalPages {
-				// Never mark everything gone because of one odd page.
+				// Never delete everything because of one odd page.
 				return stored, fmt.Errorf("page %d of %d has no listings", page, totalPages)
 			}
 			break
@@ -330,13 +403,13 @@ func (s *Scheduler) runSearch(ctx context.Context, src model.Source, spec model.
 			return stored, nil
 		}
 	}
-	// A full walk: whatever was not seen is gone.
-	n, err := s.cfg.Store.MarkGone(ctx, name, spec.Province, runStart)
+	// A full walk: whatever was not seen was closed.
+	n, err := s.cfg.Store.DeleteUnseen(ctx, name, spec.Province, runStart)
 	if err != nil {
 		return stored, err
 	}
 	if n > 0 {
-		s.cfg.Logger.Info("gone", "source", name, "province", spec.Province, "count", n)
+		s.cfg.Logger.Info("closed adverts deleted", "source", name, "province", spec.Province, "count", n)
 	}
 	return stored, nil
 }

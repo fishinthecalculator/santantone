@@ -7,6 +7,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -24,6 +25,7 @@ type Store interface {
 	Listings(ctx context.Context, f store.Filter, newSince time.Time) ([]store.Result, error)
 	LastRun(ctx context.Context, finished bool) (*store.Run, error)
 	GetSourceState(ctx context.Context, source string) (store.SourceState, error)
+	SetExcluded(ctx context.Context, source, id string, excluded bool) error
 }
 
 // Scheduler is the subset of *scheduler.Scheduler the server needs.
@@ -52,6 +54,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/listings", s.listings)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("POST /api/refresh", s.refresh)
+	mux.HandleFunc("POST /api/listings/{source}/{id}/exclusion", s.exclusion)
 	return securityHeaders(mux)
 }
 
@@ -131,12 +134,12 @@ func ParseFilter(q url.Values) (store.Filter, error) {
 	if src := q.Get("source"); src != "" {
 		f.Sources = strings.Split(src, ",")
 	}
-	switch q.Get("include_gone") {
+	switch q.Get("show_excluded") {
 	case "", "0", "false":
 	case "1", "true", "on":
-		f.IncludeGone = true
+		f.ShowExcluded = true
 	default:
-		return f, fmt.Errorf("include_gone: want true or false")
+		return f, fmt.Errorf("show_excluded: want true or false")
 	}
 	f.Limit = 5000
 	return f, nil
@@ -189,19 +192,53 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
-func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
-	// There is no authentication, so at least refuse cross-site requests:
-	// a web page must not be able to make this daemon hit the platforms.
+// sameOrigin refuses cross-site requests.  There is no authentication, so
+// this at least stops other web pages from making this daemon hit the
+// platforms or change its data.
+func sameOrigin(r *http.Request) error {
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-		s.fail(w, http.StatusForbidden, fmt.Errorf("cross-site request refused"))
-		return
+		return fmt.Errorf("cross-site request refused")
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		if u, err := url.Parse(origin); err != nil || u.Host != r.Host {
-			s.fail(w, http.StatusForbidden, fmt.Errorf("cross-origin request refused"))
-			return
+			return fmt.Errorf("cross-origin request refused")
 		}
+	}
+	return nil
+}
+
+func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
+	if err := sameOrigin(r); err != nil {
+		s.fail(w, http.StatusForbidden, err)
+		return
 	}
 	started := s.Scheduler.Trigger()
 	writeJSON(w, http.StatusAccepted, map[string]bool{"started": started})
+}
+
+// exclusion sets whether the user excluded a listing, from a JSON body
+// {"excluded": true|false}.
+func (s *Server) exclusion(w http.ResponseWriter, r *http.Request) {
+	if err := sameOrigin(r); err != nil {
+		s.fail(w, http.StatusForbidden, err)
+		return
+	}
+	var body struct {
+		Excluded *bool `json:"excluded"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || body.Excluded == nil {
+		s.fail(w, http.StatusBadRequest, fmt.Errorf(`want {"excluded": true|false}`))
+		return
+	}
+	err := s.Store.SetExcluded(r.Context(), r.PathValue("source"), r.PathValue("id"), *body.Excluded)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		s.fail(w, http.StatusNotFound, err)
+	case err != nil:
+		s.fail(w, http.StatusInternalServerError, err)
+	default:
+		writeJSON(w, http.StatusOK, map[string]bool{"excluded": *body.Excluded})
+	}
 }

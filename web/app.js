@@ -109,7 +109,7 @@ function details(l) {
       el('strong', { textContent: euro.format(l.price_eur) }), '/mese',
       el('span', { className: `badge source-${l.source}`, textContent: SOURCE_LABELS[l.source] || l.source }),
       l.new && el('span', { className: 'badge new', textContent: 'nuovo' }),
-      l.gone && el('span', { className: 'badge gone', textContent: 'ritirato' })),
+      l.excluded && el('span', { className: 'badge excluded', textContent: 'escluso' })),
     el('h3', { textContent: l.title }),
     el('p', { className: 'facts', textContent: facts(l) }),
     el('p', { className: 'place', textContent: place(l) }));
@@ -122,18 +122,40 @@ function details(l) {
   return frag;
 }
 
+// The "Exclude" checkbox of a card.  Checking it hides the listing, unless
+// "Show excluded" is on; unchecking it brings the listing back.
+function excludeBox(l) {
+  const box = el('input', { type: 'checkbox', checked: !!l.excluded });
+  box.addEventListener('change', async () => {
+    box.disabled = true;
+    try {
+      const resp = await fetch(
+        `/api/listings/${encodeURIComponent(l.source)}/${encodeURIComponent(l.source_id)}/exclusion`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ excluded: box.checked }) });
+      if (!resp.ok) throw new Error((await resp.json()).error || resp.statusText);
+      await loadListings();
+    } catch (err) {
+      box.checked = !box.checked;
+      box.disabled = false;
+      statusLine.textContent = `Impossibile salvare l'esclusione: ${err.message}`;
+    }
+  });
+  return el('label', { className: 'exclude' }, box, ' Exclude');
+}
+
 function render() {
   count.value = `(${listings.length})`;
   const items = listings.map((l) => {
     const key = keyOf(l);
-    const article = el('article', { className: 'card' }, details(l));
+    const article = el('article', { className: 'card' }, details(l), excludeBox(l));
     article.dataset.key = key;
     if (l.new) article.classList.add('is-new');
-    if (l.gone) article.classList.add('is-gone');
+    if (l.excluded) article.classList.add('is-excluded');
     article.addEventListener('mouseenter', () => highlight(key, false));
     article.addEventListener('mouseleave', () => highlight(null, false));
     article.addEventListener('click', (ev) => {
-      if (ev.target.closest('a')) return;
+      if (ev.target.closest('a, label, input')) return;
       if (l.lat != null && map) map.flyTo({ center: [l.lon, l.lat], zoom: Math.max(map.getZoom(), 14) });
     });
     return el('li', {}, article);
@@ -167,7 +189,7 @@ function geojson() {
     features: listings.filter((l) => l.lat != null && l.lon != null).map((l) => ({
       type: 'Feature',
       geometry: { type: 'Point', coordinates: [l.lon, l.lat] },
-      properties: { key: keyOf(l), source: l.source, new: !!l.new, price: l.price_eur },
+      properties: { key: keyOf(l), source: l.source, new: !!l.new, excluded: !!l.excluded, price: l.price_eur },
     })),
   };
 }
@@ -231,8 +253,9 @@ async function initMap() {
       source: 'listings',
       filter: ['!', ['has', 'point_count']],
       paint: {
-        'circle-color': ['match', ['get', 'source'],
-          ...Object.entries(SOURCE_COLORS).flat(), '#666'],
+        'circle-color': ['case', ['get', 'excluded'], '#999',
+          ['match', ['get', 'source'], ...Object.entries(SOURCE_COLORS).flat(), '#666']],
+        'circle-opacity': ['case', ['get', 'excluded'], 0.5, 1],
         'circle-radius': ['case', ['boolean', ['feature-state', 'hl'], false], 11, 7],
         'circle-stroke-width': ['case', ['get', 'new'], 3, 1.5],
         'circle-stroke-color': ['case', ['get', 'new'], '#f5b700', '#fff'],
@@ -274,6 +297,14 @@ async function initMap() {
 
 function sourceText(s) {
   const name = SOURCE_LABELS[s.source] || s.source;
+  let text = sourceStatusText(s, name);
+  if (s.checks_blocked_until && new Date(s.checks_blocked_until) > new Date()) {
+    text += ` (verifica annunci chiusi sospesa fino alle ${dateTime.format(new Date(s.checks_blocked_until))})`;
+  }
+  return text;
+}
+
+function sourceStatusText(s, name) {
   switch (s.status) {
     case 'ok': return `${name}: ok`;
     case 'blocked': return `${name}: bloccato, riprovo dopo le ${dateTime.format(new Date(s.blocked_until))}`;

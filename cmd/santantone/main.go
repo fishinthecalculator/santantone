@@ -102,11 +102,12 @@ func run(args []string) error {
 			Geocoder: geo.NewNominatim("santantone/"+Version, db),
 			Logger:   log,
 		},
-		Sources:  srcs,
-		Searches: cfg.Searches,
-		Interval: time.Duration(cfg.Interval),
-		MaxPages: cfg.MaxPagesPerRun,
-		Logger:   log,
+		Sources:   srcs,
+		Searches:  cfg.Searches,
+		Interval:  time.Duration(cfg.Interval),
+		MaxPages:  cfg.MaxPagesPerRun,
+		MaxChecks: *cfg.MaxChecksPerRun,
+		Logger:    log,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -131,7 +132,9 @@ func run(args []string) error {
 	}
 	log.Info("santantone started", "version", Version, "url", "http://"+ln.Addr().String(),
 		"state_dir", cfg.StateDir, "interval", time.Duration(cfg.Interval),
-		"min_request_interval", time.Duration(cfg.MinRequestInterval), "sources", cfg.Sources)
+		"min_request_interval", time.Duration(cfg.MinRequestInterval),
+		"max_pages_per_run", cfg.MaxPagesPerRun, "max_checks_per_run", *cfg.MaxChecksPerRun,
+		"sources", cfg.Sources)
 
 	done := make(chan struct{})
 	go func() {

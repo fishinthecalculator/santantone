@@ -230,3 +230,40 @@ func TestDecodeJSString(t *testing.T) {
 		t.Errorf("rest %q", rest)
 	}
 }
+
+func TestAdvertClosed(t *testing.T) {
+	tests := []struct {
+		name string
+		src  model.ClosedChecker
+		id   string
+		page model.Page
+		want bool
+	}{
+		// Recorded pages: an open advert, and one deactivated in 2016,
+		// which idealista serves as 404 with a notice.
+		{"idealista open", Idealista{}, "10857537",
+			model.Page{URL: "https://www.idealista.it/immobile/10857537/", Status: 200, HTML: fixture(t, "idealista-advert")}, false},
+		{"idealista closed", Idealista{}, "10000001",
+			model.Page{URL: "https://www.idealista.it/immobile/10000001/", Status: 404, HTML: fixture(t, "idealista-closed")}, true},
+		{"idealista closed notice without status", Idealista{}, "10000001",
+			model.Page{URL: "https://www.idealista.it/immobile/10000001/", HTML: fixture(t, "idealista-closed")}, true},
+		{"casa open", Casa{}, "55442605",
+			model.Page{URL: "https://www.casa.it/immobili/55442605/", Status: 200, HTML: fixture(t, "casa-advert")}, false},
+		{"gone", Casa{}, "1", model.Page{URL: "https://www.casa.it/immobili/1/", Status: 410}, true},
+		{"redirected to the search", Immobiliare{}, "123",
+			model.Page{URL: "https://www.immobiliare.it/affitto-case/bologna/", Status: 200}, true},
+		// No conclusion from errors: try again later.
+		{"forbidden", Immobiliare{}, "123", model.Page{URL: "https://www.immobiliare.it/annunci/123/", Status: 403}, false},
+		{"server error", Casa{}, "1", model.Page{URL: "https://www.casa.it/immobili/1/", Status: 503}, false},
+	}
+	for _, tt := range tests {
+		if got := tt.src.AdvertClosed(tt.id, tt.page); got != tt.want {
+			t.Errorf("%s: AdvertClosed = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+	for _, s := range Registry {
+		if _, ok := s.(model.ClosedChecker); !ok {
+			t.Errorf("%s does not implement ClosedChecker", s.Name())
+		}
+	}
+}

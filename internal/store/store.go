@@ -23,6 +23,7 @@ type Store struct {
 	db *sql.DB
 }
 
+// schema is version 0 of the database; migrations upgrade it.
 const schema = `
 CREATE TABLE IF NOT EXISTS listings (
 	source        TEXT NOT NULL,
@@ -44,7 +45,7 @@ CREATE TABLE IF NOT EXISTS listings (
 	altitude_m    INTEGER,
 	first_seen    INTEGER NOT NULL,
 	last_seen     INTEGER NOT NULL,
-	gone          INTEGER NOT NULL DEFAULT 0,
+	gone          INTEGER NOT NULL DEFAULT 0,  -- dropped by migration 1
 	PRIMARY KEY (source, source_id)
 );
 CREATE INDEX IF NOT EXISTS listings_price ON listings (price_eur);
@@ -85,12 +86,56 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	// A crash leaves runs "running" forever; close them.
 	if _, err := db.Exec(`UPDATE runs SET status='error', error='interrupted', ended=started WHERE status='running'`); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return &Store{db: db}, nil
+}
+
+// migrations upgrade the schema; migrations[i] goes from version i to
+// i+1, tracked in PRAGMA user_version.  The base schema is version 0.
+var migrations = []string{
+	// 1: user exclusions; closed adverts are deleted rather than flagged
+	// gone; "checked" is when an advert was last confirmed open.
+	`ALTER TABLE listings ADD COLUMN user_excluded INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE listings ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
+	 UPDATE listings SET checked = last_seen;
+	 DELETE FROM listings WHERE gone = 1;
+	 ALTER TABLE listings DROP COLUMN gone;
+	 ALTER TABLE source_state ADD COLUMN checks_blocked_until INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE source_state ADD COLUMN check_backoff_level INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE source_state ADD COLUMN checks_deleted INTEGER NOT NULL DEFAULT 0;`,
+}
+
+func migrate(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	for ; version < len(migrations); version++ {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(migrations[version]); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("to version %d: %w", version+1, err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, version+1)); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the database.
@@ -105,25 +150,26 @@ func fromUnix(v int64) time.Time {
 	return time.Unix(v, 0)
 }
 
-// Upsert inserts or refreshes l, seen at now.  first_seen is kept for known
-// listings, and they are no longer gone.  It reports whether l is new.
+// Upsert inserts or refreshes l, seen (hence confirmed open) at now.
+// first_seen and the user's exclusion are kept for known listings.  It
+// reports whether l is new.
 func (s *Store) Upsert(ctx context.Context, l model.Listing, now time.Time) (bool, error) {
 	var first int64
 	err := s.db.QueryRowContext(ctx, `
 INSERT INTO listings (source, source_id, url, title, price_eur, surface_m2, rooms, floor, floor_raw,
-	comune, comune_istat, province, address, lat, lon, geo_precision, altitude_m, first_seen, last_seen, gone)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+	comune, comune_istat, province, address, lat, lon, geo_precision, altitude_m, first_seen, last_seen, checked)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT (source, source_id) DO UPDATE SET
 	url=excluded.url, title=excluded.title, price_eur=excluded.price_eur,
 	surface_m2=excluded.surface_m2, rooms=excluded.rooms, floor=excluded.floor,
 	floor_raw=excluded.floor_raw, comune=excluded.comune, comune_istat=excluded.comune_istat,
 	province=excluded.province, address=excluded.address, lat=excluded.lat, lon=excluded.lon,
 	geo_precision=excluded.geo_precision, altitude_m=excluded.altitude_m,
-	last_seen=excluded.last_seen, gone=0
+	last_seen=excluded.last_seen, checked=excluded.checked
 RETURNING first_seen`,
 		l.Source, l.SourceID, l.URL, l.Title, l.PriceEUR, l.SurfaceM2, l.Rooms, l.Floor, l.FloorRaw,
 		l.Comune, l.ComuneISTAT, l.Province, l.Address, l.Lat, l.Lon, l.GeoPrecision, l.AltitudeM,
-		unix(now), unix(now)).Scan(&first)
+		unix(now), unix(now), unix(now)).Scan(&first)
 	if err != nil {
 		return false, err
 	}
@@ -157,16 +203,75 @@ func (s *Store) Known(ctx context.Context, source string, ids []string) (map[str
 	return known, rows.Err()
 }
 
-// MarkGone flags the listings of source in province not seen since since.
-// Call it only after a full walk of the search results.
-func (s *Store) MarkGone(ctx context.Context, source, province string, since time.Time) (int64, error) {
+// DeleteUnseen deletes the listings of source in province not seen since
+// since: their adverts were closed.  Call it only after a full walk of the
+// search results.
+func (s *Store) DeleteUnseen(ctx context.Context, source, province string, since time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE listings SET gone=1 WHERE source=? AND province=? AND last_seen<? AND gone=0`,
+		`DELETE FROM listings WHERE source=? AND province=? AND last_seen<?`,
 		source, province, unix(since))
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// Delete deletes one listing, whose advert was closed.
+func (s *Store) Delete(ctx context.Context, source, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM listings WHERE source=? AND source_id=?`, source, id)
+	return err
+}
+
+// ToCheck is a listing whose advert should be checked.
+type ToCheck struct {
+	SourceID string
+	URL      string
+}
+
+// Unconfirmed returns up to limit listings of source neither seen nor
+// checked since since, the longest unconfirmed first.
+func (s *Store) Unconfirmed(ctx context.Context, source string, since time.Time, limit int) ([]ToCheck, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT source_id, url FROM listings
+WHERE source=? AND last_seen<? AND checked<? ORDER BY checked, source_id LIMIT ?`,
+		source, unix(since), unix(since), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ToCheck
+	for rows.Next() {
+		var c ToCheck
+		if err := rows.Scan(&c.SourceID, &c.URL); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// MarkChecked records that the advert of a listing was open at now.
+func (s *Store) MarkChecked(ctx context.Context, source, id string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE listings SET checked=? WHERE source=? AND source_id=?`,
+		unix(now), source, id)
+	return err
+}
+
+// ErrNotFound is returned for an unknown listing.
+var ErrNotFound = errors.New("no such listing")
+
+// SetExcluded hides (or shows again) a listing in the results.
+func (s *Store) SetExcluded(ctx context.Context, source, id string, excluded bool) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE listings SET user_excluded=? WHERE source=? AND source_id=?`,
+		excluded, source, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // Filter selects listings.  Nil bounds are open.
@@ -177,7 +282,7 @@ type Filter struct {
 	AltMin, AltMax         *int
 	Province               string
 	Sources                []string
-	IncludeGone            bool
+	ShowExcluded           bool // also return listings the user excluded
 	Limit                  int
 }
 
@@ -216,11 +321,11 @@ func (s *Store) Listings(ctx context.Context, f Filter, newSince time.Time) ([]R
 			args = append(args, src)
 		}
 	}
-	if !f.IncludeGone {
-		where = append(where, "gone=0")
+	if !f.ShowExcluded {
+		where = append(where, "user_excluded=0")
 	}
 	q := `SELECT source, source_id, url, title, price_eur, surface_m2, rooms, floor, floor_raw,
-	comune, comune_istat, province, address, lat, lon, geo_precision, altitude_m, first_seen, last_seen, gone
+	comune, comune_istat, province, address, lat, lon, geo_precision, altitude_m, first_seen, last_seen, user_excluded
 FROM listings`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
@@ -243,7 +348,7 @@ FROM listings`
 		var first, last int64
 		if err := rows.Scan(&l.Source, &l.SourceID, &l.URL, &l.Title, &l.PriceEUR, &surface, &rooms,
 			&floor, &l.FloorRaw, &l.Comune, &l.ComuneISTAT, &l.Province, &l.Address, &lat, &lon,
-			&l.GeoPrecision, &alt, &first, &last, &l.Gone); err != nil {
+			&l.GeoPrecision, &alt, &first, &last, &l.Excluded); err != nil {
 			return nil, err
 		}
 		l.SurfaceM2 = nullInt(surface)
@@ -324,32 +429,44 @@ type SourceState struct {
 	BlockedUntil time.Time `json:"blocked_until,omitzero"`
 	BackoffLevel int       `json:"backoff_level"`
 	Listings     int       `json:"listings"` // listings seen in the last attempt
+	// Advert checks back off on their own, so that a captcha on an advert
+	// page does not stop the searches.
+	ChecksBlockedUntil time.Time `json:"checks_blocked_until,omitzero"`
+	CheckBackoffLevel  int       `json:"check_backoff_level"`
+	ChecksDeleted      int       `json:"checks_deleted"` // closed adverts found in the last attempt
 }
 
 // GetSourceState returns the state of source; a never-run source has an
 // empty status.
 func (s *Store) GetSourceState(ctx context.Context, source string) (SourceState, error) {
 	st := SourceState{Source: source}
-	var attempt, ok, blocked int64
-	err := s.db.QueryRowContext(ctx, `SELECT status, error, last_attempt, last_ok, blocked_until, backoff_level, listings
-FROM source_state WHERE source=?`, source).Scan(&st.Status, &st.Error, &attempt, &ok, &blocked, &st.BackoffLevel, &st.Listings)
+	var attempt, ok, blocked, checksBlocked int64
+	err := s.db.QueryRowContext(ctx, `SELECT status, error, last_attempt, last_ok, blocked_until, backoff_level, listings,
+	checks_blocked_until, check_backoff_level, checks_deleted
+FROM source_state WHERE source=?`, source).Scan(&st.Status, &st.Error, &attempt, &ok, &blocked, &st.BackoffLevel, &st.Listings,
+		&checksBlocked, &st.CheckBackoffLevel, &st.ChecksDeleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, nil
 	}
 	st.LastAttempt, st.LastOK, st.BlockedUntil = fromUnix(attempt), fromUnix(ok), fromUnix(blocked)
+	st.ChecksBlockedUntil = fromUnix(checksBlocked)
 	return st, err
 }
 
 // PutSourceState saves st.
 func (s *Store) PutSourceState(ctx context.Context, st SourceState) error {
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO source_state (source, status, error, last_attempt, last_ok, blocked_until, backoff_level, listings)
-VALUES (?,?,?,?,?,?,?,?)
+INSERT INTO source_state (source, status, error, last_attempt, last_ok, blocked_until, backoff_level, listings,
+	checks_blocked_until, check_backoff_level, checks_deleted)
+VALUES (?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT (source) DO UPDATE SET status=excluded.status, error=excluded.error,
 	last_attempt=excluded.last_attempt, last_ok=excluded.last_ok, blocked_until=excluded.blocked_until,
-	backoff_level=excluded.backoff_level, listings=excluded.listings`,
+	backoff_level=excluded.backoff_level, listings=excluded.listings,
+	checks_blocked_until=excluded.checks_blocked_until, check_backoff_level=excluded.check_backoff_level,
+	checks_deleted=excluded.checks_deleted`,
 		st.Source, st.Status, st.Error, unixOrZero(st.LastAttempt), unixOrZero(st.LastOK),
-		unixOrZero(st.BlockedUntil), st.BackoffLevel, st.Listings)
+		unixOrZero(st.BlockedUntil), st.BackoffLevel, st.Listings,
+		unixOrZero(st.ChecksBlockedUntil), st.CheckBackoffLevel, st.ChecksDeleted)
 	return err
 }
 

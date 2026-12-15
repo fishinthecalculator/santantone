@@ -5,6 +5,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -68,24 +71,118 @@ func TestUpsertAndFilter(t *testing.T) {
 		t.Errorf("Known = %v, %v", known, err)
 	}
 
-	// Only listing 2 was seen at t1: a full walk then marks 1 and 3 gone.
-	n, err := s.MarkGone(ctx, "casa", "BO", t1)
+	// Only listing 2 was seen at t1: a full walk then deletes 1 and 3.
+	n, err := s.DeleteUnseen(ctx, "casa", "BO", t1)
 	if err != nil || n != 2 {
-		t.Fatalf("MarkGone = %d, %v", n, err)
+		t.Fatalf("DeleteUnseen = %d, %v", n, err)
 	}
-	got, _ = s.Listings(ctx, Filter{}, time.Time{})
-	if len(got) != 1 {
-		t.Errorf("gone listings shown: %+v", got)
+	got, _ = s.Listings(ctx, Filter{ShowExcluded: true}, time.Time{})
+	if len(got) != 1 || got[0].SourceID != "2" {
+		t.Errorf("after DeleteUnseen: %+v", got)
 	}
-	got, _ = s.Listings(ctx, Filter{IncludeGone: true}, time.Time{})
-	if len(got) != 3 {
-		t.Errorf("include gone: %d listings", len(got))
+}
+
+func TestExclusion(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	t0 := time.Unix(1_800_000_000, 0)
+	s.Upsert(ctx, listing("1", 500, 40, 54), t0)
+	s.Upsert(ctx, listing("2", 600, 40, 54), t0)
+
+	if err := s.SetExcluded(ctx, "casa", "1", true); err != nil {
+		t.Fatal(err)
 	}
-	// Seen again: back from the dead.
-	s.Upsert(ctx, listing("1", 500, 40, 54), t1.Add(time.Hour))
-	got, _ = s.Listings(ctx, Filter{}, time.Time{})
-	if len(got) != 2 {
-		t.Errorf("resurrected listing missing: %+v", got)
+	got, _ := s.Listings(ctx, Filter{}, time.Time{})
+	if len(got) != 1 || got[0].SourceID != "2" || got[0].Excluded {
+		t.Errorf("excluded listing shown: %+v", got)
+	}
+	got, _ = s.Listings(ctx, Filter{ShowExcluded: true}, time.Time{})
+	if len(got) != 2 || !got[0].Excluded || got[1].Excluded {
+		t.Errorf("show excluded: %+v", got)
+	}
+	// A refresh must not undo the user's choice.
+	s.Upsert(ctx, listing("1", 450, 40, 54), t0.Add(time.Hour))
+	if got, _ := s.Listings(ctx, Filter{}, time.Time{}); len(got) != 1 {
+		t.Errorf("upsert cleared the exclusion: %+v", got)
+	}
+	if err := s.SetExcluded(ctx, "casa", "1", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Listings(ctx, Filter{}, time.Time{}); len(got) != 2 {
+		t.Errorf("unexcluded listing missing: %+v", got)
+	}
+	if err := s.SetExcluded(ctx, "casa", "nope", true); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown listing: %v", err)
+	}
+}
+
+func TestChecks(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	t0 := time.Unix(1_800_000_000, 0)
+	for _, id := range []string{"1", "2", "3"} {
+		s.Upsert(ctx, listing(id, 500, 40, 54), t0)
+	}
+	run := t0.Add(time.Hour)
+	s.Upsert(ctx, listing("3", 500, 40, 54), run) // met by the run
+	s.MarkChecked(ctx, "casa", "1", t0.Add(-time.Hour))
+
+	todo, err := s.Unconfirmed(ctx, "casa", run, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1 was confirmed longest ago, so it comes first; 3 was met.
+	if len(todo) != 2 || todo[0].SourceID != "1" || todo[1].SourceID != "2" || todo[0].URL == "" {
+		t.Fatalf("Unconfirmed = %+v", todo)
+	}
+	if todo, _ := s.Unconfirmed(ctx, "casa", run, 1); len(todo) != 1 {
+		t.Errorf("limit ignored: %+v", todo)
+	}
+	s.MarkChecked(ctx, "casa", "1", run)
+	if err := s.Delete(ctx, "casa", "2"); err != nil {
+		t.Fatal(err)
+	}
+	if todo, _ := s.Unconfirmed(ctx, "casa", run, 10); len(todo) != 0 {
+		t.Errorf("after check and delete: %+v", todo)
+	}
+}
+
+// TestMigration opens a database in the original schema, with a gone
+// listing, as left by santantone 0.1.0.
+func TestMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	for i, gone := range []int{0, 1} {
+		if _, err := db.Exec(`INSERT INTO listings (source, source_id, url, title, price_eur, first_seen, last_seen, gone)
+VALUES ('casa', ?, 'u', 't', 500, 1, 7, ?)`, fmt.Sprint(i), gone); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.Listings(context.Background(), Filter{ShowExcluded: true}, time.Time{})
+	if err != nil || len(got) != 1 || got[0].SourceID != "0" || got[0].Excluded {
+		t.Fatalf("migrated listings = %+v, %v", got, err)
+	}
+	todo, _ := s.Unconfirmed(context.Background(), "casa", time.Unix(8, 0), 10)
+	if len(todo) != 1 {
+		t.Errorf("checked not initialized from last_seen: %+v", todo)
+	}
+	s.Close()
+	// Reopening must not migrate again.
+	if s, err = Open(path); err != nil {
+		t.Fatalf("reopen: %v", err)
 	}
 }
 

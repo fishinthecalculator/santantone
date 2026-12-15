@@ -35,7 +35,7 @@ type Listing struct {
 	AltitudeM    *int      `json:"altitude_m,omitempty"`
 	FirstSeen    time.Time `json:"first_seen"`
 	LastSeen     time.Time `json:"last_seen"`
-	Gone         bool      `json:"gone"`
+	Excluded     bool      `json:"excluded"` // hidden by the user
 }
 
 // Page is a rendered page.
@@ -65,6 +65,12 @@ type Source interface {
 	PageURL(spec SearchSpec, page int) (string, error)
 	// Parse extracts listings plus paging info from rendered HTML.
 	Parse(html []byte) (items []Listing, totalPages int, err error)
+}
+
+// ClosedChecker is implemented by sources that can tell, from the rendered
+// page of one of their adverts, whether the advert was closed.
+type ClosedChecker interface {
+	AdvertClosed(sourceID string, page Page) bool
 }
 
 // Ptr returns a pointer to v.

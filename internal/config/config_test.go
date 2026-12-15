@@ -18,7 +18,7 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.Listen != "127.0.0.1:8080" || time.Duration(cfg.Interval) != 6*time.Hour ||
 		time.Duration(cfg.MinRequestInterval) != 45*time.Second || cfg.MaxPagesPerRun != 10 ||
-		len(cfg.Sources) != 3 {
+		len(cfg.Sources) != 3 || *cfg.MaxChecksPerRun != 5 {
 		t.Errorf("defaults %+v", cfg)
 	}
 }
@@ -52,6 +52,7 @@ func TestInvalid(t *testing.T) {
 		{"--sources", "ebay"},
 		{"--interval", "1s"},
 		{"--max-pages-per-run", "0"},
+		{"--max-checks-per-run", "-1"},
 		{"--config", write(`{"searches":[{"province":"RM"}]}`)},
 		{"--config", write(`{"searches":[{"province":"BO"},{"province":"BO"}]}`)},
 		{"--config", write(`{"searches":[{"province":"BO","price_min":900,"price_max":500}]}`)},
@@ -61,5 +62,14 @@ func TestInvalid(t *testing.T) {
 		if _, err := Load(append(args, "--state-dir", dir), io.Discard); err == nil {
 			t.Errorf("%v accepted", args)
 		}
+	}
+}
+
+func TestChecksCanBeDisabled(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "c.json")
+	os.WriteFile(file, []byte(`{"max_checks_per_run": 0}`), 0o644)
+	cfg, err := Load([]string{"--config", file, "--state-dir", "/x"}, io.Discard)
+	if err != nil || *cfg.MaxChecksPerRun != 0 {
+		t.Errorf("max_checks_per_run 0: %v, %v", cfg.MaxChecksPerRun, err)
 	}
 }

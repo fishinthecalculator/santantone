@@ -25,6 +25,19 @@ the `/info` page tells the story.
   0–50% jitter), at most 10 pages per platform and search per run.  A run
   stops paging at the first advert it already knows (immobiliare.it and
   idealista.it only, whose sort order is verified).
+- Closed adverts are deleted.  A run that walks every result page deletes
+  the adverts it did not meet.  Walks usually stop earlier (page limit,
+  known advert), so each run also opens up to `--max-checks-per-run`
+  (default 5) adverts per platform that it did not meet, longest
+  unconfirmed first.  It deletes those that answer 404/410, redirect away
+  from the advert, or say the advert is no longer available.  idealista.it
+  answers 404 for closed adverts (verified).  immobiliare.it and casa.it
+  sometimes answer advert pages with a captcha: then only the checks of that
+  platform back off (1 h … 24 h), and its searches go on.
+- Each card has an **Exclude** checkbox.  Excluded adverts disappear from
+  the list and the map, and stay excluded across refreshes.  **Show
+  excluded** shows them again, so you can uncheck **Exclude** to bring one
+  back.
 - If a platform answers with a captcha or an "access denied" page, it is
   marked *blocked* and left alone for 1 h, 2 h, 4 h … up to 24 h.  The
   status line shows this.
@@ -72,6 +85,7 @@ Main flags (see `santantone --help`):
 | `--interval` | `6h` |
 | `--min-request-interval` | `45s` |
 | `--max-pages-per-run` | `10` |
+| `--max-checks-per-run` | `5` |
 | `--state-dir` | `$XDG_STATE_HOME/santantone` |
 | `--chromium` | `$SANTANTONE_CHROMIUM`, then the usual install locations |
 | `--chromium-no-sandbox` | off |
@@ -80,8 +94,9 @@ Main flags (see `santantone --help`):
 prints its HTML.  `scripts/capture-fixture.sh` uses it to record the parser
 fixtures.
 
-API: `GET /api/listings?price_min=&price_max=&m2_min=&m2_max=&rooms_min=&rooms_max=&alt_min=&alt_max=&province=&include_gone=`,
-`GET /api/status`, `POST /api/refresh`.
+API: `GET /api/listings?price_min=&price_max=&m2_min=&m2_max=&rooms_min=&rooms_max=&alt_min=&alt_max=&province=&show_excluded=`,
+`GET /api/status`, `POST /api/refresh`,
+`POST /api/listings/{source}/{id}/exclusion` with `{"excluded": true|false}`.
 
 ## Guix
 

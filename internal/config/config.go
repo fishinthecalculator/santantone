@@ -44,6 +44,7 @@ type Config struct {
 	Interval           Duration           `json:"interval,omitempty"`
 	MinRequestInterval Duration           `json:"min_request_interval,omitempty"`
 	MaxPagesPerRun     int                `json:"max_pages_per_run,omitempty"`
+	MaxChecksPerRun    *int               `json:"max_checks_per_run,omitempty"`
 	StateDir           string             `json:"state_dir,omitempty"`
 	Chromium           string             `json:"chromium,omitempty"`
 	ChromiumNoSandbox  bool               `json:"chromium_no_sandbox,omitempty"`
@@ -60,6 +61,7 @@ func Default() Config {
 		Interval:           Duration(6 * time.Hour),
 		MinRequestInterval: Duration(45 * time.Second),
 		MaxPagesPerRun:     10,
+		MaxChecksPerRun:    model.Ptr(5),
 		StateDir:           defaultStateDir(),
 		Sources:            sources.Names(),
 		Searches:           []model.SearchSpec{{Province: "BO"}},
@@ -95,6 +97,7 @@ func Load(args []string, stderr io.Writer) (Config, error) {
 	interval := fs.Duration("interval", time.Duration(def.Interval), "time between fetch runs")
 	minReq := fs.Duration("min-request-interval", time.Duration(def.MinRequestInterval), "minimum gap between two page loads (plus 0-50% jitter)")
 	maxPages := fs.Int("max-pages-per-run", def.MaxPagesPerRun, "maximum pages per source and search in one run")
+	maxChecks := fs.Int("max-checks-per-run", *def.MaxChecksPerRun, "adverts per source opened in one run to find closed ones (0 disables)")
 	stateDir := fs.String("state-dir", def.StateDir, "`directory` for the database and the browser profile")
 	chromium := fs.String("chromium", "", "Chromium/Chrome `executable` (default: $SANTANTONE_CHROMIUM, then a search of usual locations)")
 	noSandbox := fs.Bool("chromium-no-sandbox", false, "disable the Chromium sandbox (needed in some containers)")
@@ -142,6 +145,8 @@ Flags:
 			cfg.MinRequestInterval = Duration(*minReq)
 		case "max-pages-per-run":
 			cfg.MaxPagesPerRun = *maxPages
+		case "max-checks-per-run":
+			cfg.MaxChecksPerRun = maxChecks
 		case "state-dir":
 			cfg.StateDir = *stateDir
 		case "chromium":
@@ -178,6 +183,9 @@ func (c Config) Validate() error {
 	}
 	if c.MaxPagesPerRun < 1 {
 		errs = append(errs, errors.New("max-pages-per-run must be at least 1"))
+	}
+	if c.MaxChecksPerRun == nil || *c.MaxChecksPerRun < 0 {
+		errs = append(errs, errors.New("max-checks-per-run must not be negative"))
 	}
 	if c.StateDir == "" {
 		errs = append(errs, errors.New("state-dir must be set"))

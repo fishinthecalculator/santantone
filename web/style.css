@@ -129,7 +129,8 @@ main {
 }
 
 .card.is-new { border-left-color: var(--new); }
-.card.is-gone { opacity: .6; }
+.card.is-excluded { opacity: .6; }
+.exclude { display: inline-block; margin-top: .2rem; font-size: .85rem; cursor: pointer; }
 .card.highlight { background: var(--highlight); }
 
 .card h3, .popup h3 { font-size: .95rem; margin: .2rem 0; font-weight: 500; }
@@ -153,7 +154,7 @@ main {
 .source-idealista { background: #b8457a; }
 .source-casa { background: #2f6fbf; }
 .badge.new { background: var(--new); color: #000; }
-.badge.gone { background: #888; }
+.badge.excluded { background: #888; }
 
 .maplibregl-popup-content { background: var(--card); color: var(--fg); }
 

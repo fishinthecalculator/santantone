@@ -32,6 +32,7 @@
             santantone-configuration-interval
             santantone-configuration-min-request-interval
             santantone-configuration-max-pages-per-run
+            santantone-configuration-max-checks-per-run
             santantone-configuration-sources
             santantone-configuration-searches
             santantone-configuration-state-directory
@@ -106,6 +107,11 @@ the platforms block clients that hurry.")
   (max-pages-per-run
    (integer 10)
    "Maximum pages per platform and search in one run.")
+  (max-checks-per-run
+   (integer 5)
+   "How many adverts per platform and run are opened to find closed ones,
+among those the run did not meet.  Closed adverts are deleted.  0 disables
+the checks.")
   (sources
    (list-of-strings '("immobiliare" "idealista" "casa"))
    "The platforms to fetch.")
@@ -173,7 +179,7 @@ GROUP, when true, are the account to run as.  STATE-DIRECTORY, when true,
 is passed as '--state-dir'.  LOG-FILE is a string or a gexp."
   (match-record config <santantone-configuration>
     (package listen interval min-request-interval max-pages-per-run
-     chromium-no-sandbox? extra-arguments)
+     max-checks-per-run chromium-no-sandbox? extra-arguments)
     (list
      (shepherd-service
       (provision '(santantone))
@@ -187,6 +193,7 @@ is passed as '--state-dir'.  LOG-FILE is a string or a gexp."
                 "--interval" #$interval
                 "--min-request-interval" #$min-request-interval
                 "--max-pages-per-run" #$(number->string max-pages-per-run)
+                "--max-checks-per-run" #$(number->string max-checks-per-run)
                 #$@(if state-directory
                        (list "--state-dir" state-directory)
                        '())

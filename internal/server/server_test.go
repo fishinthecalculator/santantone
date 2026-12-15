@@ -50,14 +50,14 @@ func newServer(t *testing.T) (http.Handler, *fakeScheduler) {
 }
 
 func TestParseFilter(t *testing.T) {
-	f, err := ParseFilter(url.Values{"price_max": {"1200"}, "alt_min": {"300"}, "province": {"mo"}, "include_gone": {"true"}})
+	f, err := ParseFilter(url.Values{"price_max": {"1200"}, "alt_min": {"300"}, "province": {"mo"}, "show_excluded": {"true"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if *f.PriceMax != 1200 || *f.AltMin != 300 || f.Province != "MO" || !f.IncludeGone || f.PriceMin != nil {
+	if *f.PriceMax != 1200 || *f.AltMin != 300 || f.Province != "MO" || !f.ShowExcluded || f.PriceMin != nil {
 		t.Errorf("filter %+v", f)
 	}
-	for _, bad := range []url.Values{{"price_max": {"lots"}}, {"province": {"RM"}}, {"include_gone": {"maybe"}}} {
+	for _, bad := range []url.Values{{"price_max": {"lots"}}, {"province": {"RM"}}, {"show_excluded": {"maybe"}}} {
 		if _, err := ParseFilter(bad); err == nil {
 			t.Errorf("%v accepted", bad)
 		}
@@ -155,5 +155,66 @@ func TestRefresh(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/refresh", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET /api/refresh: %d", rec.Code)
+	}
+}
+
+func post(h http.Handler, path, body string, hdr map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("POST", path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func listed(t *testing.T, h http.Handler, query string) []store.Result {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/listings?"+query, nil))
+	var body struct {
+		Listings []store.Result `json:"listings"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	return body.Listings
+}
+
+func TestExclusionEndpoint(t *testing.T) {
+	h, _ := newServer(t)
+	if rec := post(h, "/api/listings/casa/a/exclusion", `{"excluded": true}`, nil); rec.Code != 200 {
+		t.Fatalf("exclude: %d %s", rec.Code, rec.Body)
+	}
+	if got := listed(t, h, ""); len(got) != 1 || got[0].SourceID != "b" {
+		t.Errorf("excluded listing shown: %+v", got)
+	}
+	if got := listed(t, h, "show_excluded=true"); len(got) != 2 || !got[0].Excluded {
+		t.Errorf("show_excluded: %+v", got)
+	}
+	if rec := post(h, "/api/listings/casa/a/exclusion", `{"excluded": false}`, nil); rec.Code != 200 {
+		t.Fatalf("unexclude: %d %s", rec.Code, rec.Body)
+	}
+	if got := listed(t, h, ""); len(got) != 2 {
+		t.Errorf("unexcluded listing missing: %+v", got)
+	}
+
+	for _, tt := range []struct {
+		path, body string
+		hdr        map[string]string
+		code       int
+	}{
+		{"/api/listings/casa/zzz/exclusion", `{"excluded": true}`, nil, 404},
+		{"/api/listings/casa/a/exclusion", `{}`, nil, 400},
+		{"/api/listings/casa/a/exclusion", `{"excluded": "yes"}`, nil, 400},
+		{"/api/listings/casa/a/exclusion", `{"excluded": true}`, map[string]string{"Sec-Fetch-Site": "cross-site"}, 403},
+	} {
+		if rec := post(h, tt.path, tt.body, tt.hdr); rec.Code != tt.code {
+			t.Errorf("POST %s %s: %d, want %d", tt.path, tt.body, rec.Code, tt.code)
+		}
+	}
+	if got := listed(t, h, ""); len(got) != 2 {
+		t.Errorf("refused requests changed data: %+v", got)
 	}
 }
