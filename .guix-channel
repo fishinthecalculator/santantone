@@ -5,5 +5,5 @@
 
 (channel
  (version 0)
- (url "file:///PLACEHOLDER")      ;TODO: the public repository, once there is one
+ (url "https://github.com/fishinthecalculator/santantone.git")
  (directory ".guix/modules"))     ;look for package modules under .guix/modules
