@@ -148,6 +148,68 @@ The daemon runs as the `santantone` system user, with its state in
 `/var/lib/santantone` and its log in `/var/log/santantone.log`.  If
 unprivileged user namespaces are disabled, set `(chromium-no-sandbox? #t)`.
 
+### Reaching the web UI over Tailscale
+
+santantone has no authentication, so keep it on `127.0.0.1` and let
+[Tailscale](https://tailscale.com) publish it to your tailnet only.  The
+[Rosenthal](https://codeberg.org/hako/rosenthal) channel provides the
+`tailscale` package and `tailscale-service-type`.  Add it to
+`~/.config/guix/channels.scm`:
+
+```scheme
+(cons* (channel
+        (name 'rosenthal)
+        (url "https://codeberg.org/hako/rosenthal.git")
+        (branch "trunk")
+        (introduction
+         (make-channel-introduction
+          "7677db76330121a901604dfbad19077893865f35"
+          (openpgp-fingerprint
+           "13E7 6CD6 E649 C28C 3385  4DF5 5E5A A665 6149 17F7"))))
+       (channel
+        (name 'santantone)
+        (url "file:///PLACEHOLDER"))   ;this repository
+       %default-channels)
+```
+
+Then run both services in the operating system:
+
+```scheme
+(use-modules (gnu)
+             (rosenthal services networking)
+             (santantone-services))
+
+(operating-system
+  ;; …
+  (services
+   (cons* (service tailscale-service-type)
+          (service santantone-service-type
+                   (santantone-configuration
+                    (listen "127.0.0.1:8080")
+                    (searches (list (santantone-search (province "BO"))))))
+          %base-services)))
+```
+
+`tailscale-service-type` only runs `tailscaled`.  After `guix system
+reconfigure`, log in and publish the UI once.  `tailscaled` keeps the serve
+configuration in `/var/lib/tailscale`, so it survives reboots:
+
+```sh
+sudo tailscale up
+sudo tailscale serve --bg 8080
+tailscale serve status
+```
+
+The UI is then at `https://HOST.TAILNET.ts.net/`, for the devices of your
+tailnet only.  Your tailnet needs MagicDNS and HTTPS certificates;
+`tailscale serve` offers to turn them on.  To unpublish, run `sudo
+tailscale serve reset`.
+
+Use `tailscale serve`, never `tailscale funnel`: Funnel would put the UI,
+and its refresh and exclusion buttons, on the public internet.
+`tailscale serve` keeps the original `Host` header, so the UI's buttons pass
+santantone's same-origin check.
+
 ## Development
 
 ```sh
