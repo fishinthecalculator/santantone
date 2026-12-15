@@ -48,13 +48,13 @@ type fakeFetcher struct {
 	got     []string
 }
 
-func (f *fakeFetcher) Get(_ context.Context, url string) ([]byte, error) {
+func (f *fakeFetcher) Get(_ context.Context, url string) (model.Page, error) {
 	f.got = append(f.got, url)
 	if f.blocked {
-		return nil, fmt.Errorf("%s: %w", url, fetch.ErrBlocked)
+		return model.Page{}, fmt.Errorf("%s: %w", url, fetch.ErrBlocked)
 	}
 	n, _ := strconv.Atoi(url[strings.LastIndexByte(url, '/')+1:])
-	return []byte(strings.Join(f.src.pages[n-1], " ")), nil
+	return model.Page{URL: url, Status: 200, HTML: []byte(strings.Join(f.src.pages[n-1], " "))}, nil
 }
 
 func (f *fakeFetcher) Close() error { return nil }

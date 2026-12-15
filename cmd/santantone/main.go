@@ -186,9 +186,10 @@ func capture(args []string) error {
 		Logger:     newLogger("info"),
 	})
 	defer f.Close()
-	html, err := f.Get(context.Background(), fset.Arg(0))
-	if html != nil {
-		os.Stdout.Write(html)
+	page, err := f.Get(context.Background(), fset.Arg(0))
+	if page.HTML != nil {
+		fmt.Fprintf(os.Stderr, "status %d, final URL %s\n", page.Status, page.URL)
+		os.Stdout.Write(page.HTML)
 	}
 	return err
 }

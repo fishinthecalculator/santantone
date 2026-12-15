@@ -19,6 +19,8 @@ import (
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
+
+	"santantone/internal/model"
 )
 
 // RodConfig configures a RodFetcher.
@@ -199,10 +201,10 @@ func (f *RodFetcher) probeMajor(bin string) (string, error) {
 	return "", fmt.Errorf("unexpected product %q", v.Product)
 }
 
-// Get loads url, waits for it to settle and returns its HTML.  Requests are
+// Get loads url, waits for it to settle and returns the page.  Requests are
 // spaced by the configured minimum interval.
-func (f *RodFetcher) Get(ctx context.Context, url string) ([]byte, error) {
-	var html []byte
+func (f *RodFetcher) Get(ctx context.Context, url string) (model.Page, error) {
+	var page model.Page
 	err := f.limiter.Do(ctx, func() error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -210,37 +212,53 @@ func (f *RodFetcher) Get(ctx context.Context, url string) ([]byte, error) {
 			return err
 		}
 		f.cfg.Logger.Debug("fetch", "url", url)
-		h, err := f.load(ctx, url)
+		var err error
+		page, err = f.load(ctx, url)
 		if err != nil {
 			return err
 		}
-		html = []byte(h)
-		return checkBlocked(url, html)
+		return checkBlocked(url, page.HTML)
 	})
-	return html, err
+	return page, err
 }
 
-func (f *RodFetcher) load(ctx context.Context, url string) (string, error) {
+// pageInfo reads the final URL and the HTTP status of the main document
+// (Navigation Timing's responseStatus, Chrome 109 or later).
+const pageInfo = `() => {
+  const nav = performance.getEntriesByType('navigation')[0];
+  return {url: location.href, status: (nav && nav.responseStatus) || 0};
+}`
+
+func (f *RodFetcher) load(ctx context.Context, url string) (model.Page, error) {
 	b := f.browser.Context(ctx).Timeout(f.cfg.PageTimeout)
-	page, err := b.Page(proto.TargetCreateTarget{URL: "about:blank"})
+	p, err := b.Page(proto.TargetCreateTarget{URL: "about:blank"})
 	if err != nil {
-		return "", fmt.Errorf("new page: %w", err)
+		return model.Page{}, fmt.Errorf("new page: %w", err)
 	}
-	defer page.Close()
-	if err := page.Navigate(url); err != nil {
-		return "", fmt.Errorf("navigate %s: %w", url, err)
+	defer p.Close()
+	if err := p.Navigate(url); err != nil {
+		return model.Page{}, fmt.Errorf("navigate %s: %w", url, err)
 	}
-	if err := page.WaitLoad(); err != nil {
-		return "", fmt.Errorf("load %s: %w", url, err)
+	if err := p.WaitLoad(); err != nil {
+		return model.Page{}, fmt.Errorf("load %s: %w", url, err)
 	}
 	if err := sleep(ctx, f.cfg.Settle); err != nil {
-		return "", err
+		return model.Page{}, err
 	}
-	h, err := page.HTML()
+	h, err := p.HTML()
 	if err != nil {
-		return "", fmt.Errorf("read %s: %w", url, err)
+		return model.Page{}, fmt.Errorf("read %s: %w", url, err)
 	}
-	return h, nil
+	page := model.Page{URL: url, HTML: []byte(h)}
+	if info, err := p.Eval(pageInfo); err == nil {
+		if u := info.Value.Get("url").Str(); u != "" {
+			page.URL = u
+		}
+		page.Status = info.Value.Get("status").Int()
+	} else {
+		f.cfg.Logger.Warn("page info", "url", url, "err", err)
+	}
+	return page, nil
 }
 
 // Close kills the browser to free its memory.  The profile stays.

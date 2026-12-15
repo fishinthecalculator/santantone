@@ -38,6 +38,13 @@ type Listing struct {
 	Gone         bool      `json:"gone"`
 }
 
+// Page is a rendered page.
+type Page struct {
+	URL    string // after redirects
+	Status int    // HTTP status of the main document; 0 if unknown
+	HTML   []byte
+}
+
 // SearchSpec is a normalized search, built from the configuration.  Nil
 // bounds are open.
 type SearchSpec struct {

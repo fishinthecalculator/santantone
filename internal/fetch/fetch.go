@@ -13,11 +13,15 @@ import (
 	"math/rand/v2"
 	"sync"
 	"time"
+
+	"santantone/internal/model"
 )
 
-// Fetcher returns the rendered HTML of a URL.
+// Fetcher renders URLs.
 type Fetcher interface {
-	Get(ctx context.Context, url string) ([]byte, error)
+	// Get returns the rendered page at url.  It fails, wrapping
+	// ErrBlocked, when the page is an anti-bot page.
+	Get(ctx context.Context, url string) (model.Page, error)
 	// Close releases the browser, if any.  The next Get starts a new one.
 	Close() error
 }

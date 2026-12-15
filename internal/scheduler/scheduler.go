@@ -285,11 +285,11 @@ func (s *Scheduler) runSearch(ctx context.Context, src model.Source, spec model.
 		if err != nil {
 			return stored, err
 		}
-		html, err := s.cfg.Fetcher.Get(ctx, url)
+		pg, err := s.cfg.Fetcher.Get(ctx, url)
 		if err != nil {
 			return stored, err
 		}
-		items, tp, err := src.Parse(html)
+		items, tp, err := src.Parse(pg.HTML)
 		if err != nil {
 			return stored, fmt.Errorf("page %d: %w", page, err)
 		}
