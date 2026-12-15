@@ -112,7 +112,7 @@ from vector tiles and MapLibre styles with WebGL.")
            js-maplibre-gl))
     (inputs
      (list bash-minimal ungoogled-chromium))
-    (home-page "file:///PLACEHOLDER")
+    (home-page "https://github.com/fishinthecalculator/santantone")
     (synopsis "Map of rental adverts around Bologna and Modena")
     (description
      "santantone periodically fetches rental adverts in the provinces of

@@ -168,7 +168,7 @@ santantone has no authentication, so keep it on `127.0.0.1` and let
            "13E7 6CD6 E649 C28C 3385  4DF5 5E5A A665 6149 17F7"))))
        (channel
         (name 'santantone)
-        (url "file:///PLACEHOLDER"))   ;this repository
+        (url "https://github.com/fishinthecalculator/santantone.git"))
        %default-channels)
 ```
 
